@@ -26,6 +26,33 @@ test('新規物件の登録はadmin・office、管理はadminのみ', () => {
   assert.match(app, /editable \? .*class="btn edit-property"/);
 });
 
+test('物件の有効設定は案件からの登録とofficeで隠し、管理者の物件管理に戻すと再表示する', () => {
+  const labelClasses = new Set(['confirm-check']);
+  const label = { classList:{ toggle(name, hide) {
+    if (hide) labelClasses.add(name);
+    else labelClasses.delete(name);
+  } } };
+  const stub = { classList:{ toggle() {} }, querySelector:() => ({}), querySelectorAll:() => [] };
+  const form = { ...stub, elements:{ active:{ closest:selector => {
+    assert.equal(selector, 'label');
+    return label;
+  } } } };
+  const ctx = { can, propertyList:() => [], $:id => id === 'propertyForm' ? form : stub };
+  runInNewContext(section('function renderPropertyAdmin()', 'async function saveProperty('), ctx);
+  for (const [role, fromCase, hidden] of [
+    ['admin', true, true], ['admin', false, false],
+    ['office', false, true], ['office', true, true], ['admin', false, false]
+  ]) {
+    ctx.sessionRole = role;
+    ctx.creatingPropertyForCase = fromCase;
+    ctx.renderPropertyAdmin();
+    assert.equal(labelClasses.has('hidden'), hidden);
+  }
+  assert.match(app, /<form id="propertyForm"[^>]*>[^]*?<label class="confirm-check"><input type="checkbox" name="active"/);
+  // 共通の .confirm-check は display:flex!important のため、非表示指定の優先度を高くする。
+  assert.ok(/#propertyForm\s+\.confirm-check\.hidden\s*\{\s*display:\s*none\s*!important\s*;?\s*\}/.test(css));
+});
+
 test('物件名の部分検索と表記ゆれ、無効物件の除外', () => {
   assert.equal(propertyNameKey('  青葉　 ハイツＡ '), '青葉 ハイツa');
   assert.deepEqual(matchingProperties(properties, 'ﾊｲﾂa').map(p => p.id), ['A']);

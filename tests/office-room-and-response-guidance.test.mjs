@@ -42,7 +42,7 @@ test('local・staging・trialは同じ更新済みFrontend資産を読み込む'
     read('../index.html'), read('../staging.html'), read('../trial.html'), read('../assets/js/bootstrap.js')
   ]);
   for (const entry of [index, staging, trial]) {
-    assert.match(entry, /assets\/css\/styles\.css\?v=20261211-35/);
+    assert.match(entry, /assets\/css\/styles\.css\?v=20261211-36/);
     assert.match(entry, /assets\/js\/bootstrap\.js\?v=20261211-35/);
   }
   assert.match(bootstrap, /\.\/app\.js\?v=20261211-35/);
