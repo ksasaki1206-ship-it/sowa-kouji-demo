@@ -89,12 +89,36 @@ test('401 and role based 403', async () => {
   const unauthorized = await request('/api/v1/cases');
   assert.equal(unauthorized.response.status, 401);
   assert.equal(unauthorized.payload.error.code, 'UNAUTHORIZED');
-  const forbidden = await request('/api/v1/properties', { method:'POST', user:'office', body:{ name:'新規物件' } });
+  const forbidden = await request('/api/v1/properties', { method:'POST', user:'worker-a', body:{ name:'新規物件' } });
   assert.equal(forbidden.response.status, 403);
   assert.equal(forbidden.payload.error.code, 'FORBIDDEN');
 });
 
-test('officeは部屋の日常管理だけを行え、property・staff管理とworkerの部屋管理は拒否される', async () => {
+test('officeは有効物件を作成し、案件保存時に部屋を追加できる。物件更新・同名再登録は禁止', async () => {
+  const create = body => request('/api/v1/properties', { method:'POST', user:'office', body });
+  const result = await create({ name:'  先行　 テストＡ棟  ', address:'架空住所' });
+  assert.equal(result.response.status, 201);
+  const property = result.payload.data;
+  assert.equal(property.name, '先行 テストＡ棟');
+  assert.equal(property.active, true);
+  assert.equal((await create({ name:'先行 テストa棟' })).response.status, 409);
+  assert.equal((await create({ name:'　 ' })).response.status, 400);
+  assert.equal((await create({ name:'別物件', id:property.id })).response.status, 409);
+  assert.equal((await request('/api/v1/properties/' + property.id, { method:'PATCH', user:'office', body:{ version:1, active:false } })).response.status, 403);
+  const stored = await request('/api/v1/properties/' + property.id, { user:'office' });
+  assert.deepEqual(stored.payload.data, property);
+  const rooms = await request('/api/v1/rooms', { user:'office' });
+  assert.ok(!rooms.payload.data.some(room => room.propertyId === property.id));
+  const saved = await request('/api/v1/cases', { method:'POST', user:'office', body:{
+    propertyId:property.id, property:property.name, roomDraft:{ propertyId:property.id, roomNumber:'205号室' }
+  } });
+  assert.equal(saved.response.status, 201);
+  const room = await request('/api/v1/rooms/' + saved.payload.data.roomId, { user:'office' });
+  assert.equal(room.payload.data.propertyId, property.id);
+  assert.equal(room.payload.data.roomNumber, '205号室');
+});
+
+test('officeは部屋を管理できる。既存物件の変更・担当者管理とworkerの部屋管理は拒否される', async () => {
   const roomList = await request('/api/v1/rooms', { user:'office' });
   assert.equal(roomList.response.status, 200);
 
@@ -124,7 +148,7 @@ test('officeは部屋の日常管理だけを行え、property・staff管理とw
   assert.equal(createdCase.payload.data.roomId, createdRoom.payload.data.id);
 
   for (const result of [
-    await request('/api/v1/properties', { method:'POST', user:'office', body:{ name:'office禁止物件' } }),
+    await request('/api/v1/properties', { method:'POST', user:'office', body:{ name:'office禁止物件', active:false } }),
     await request('/api/v1/properties/property-001', { method:'PATCH', user:'office', body:{ version:1, name:'変更禁止' } }),
     await request('/api/v1/staff', { method:'POST', user:'office', body:{ name:'office禁止担当者' } }),
     await request('/api/v1/staff/staff-worker-a', { method:'PATCH', user:'office', body:{ version:1, active:false } }),

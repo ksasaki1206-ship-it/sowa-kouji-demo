@@ -211,11 +211,13 @@ paths:
       responses:
         '200': { $ref: '#/components/responses/List' }
     post:
-      summary: 物件登録（admin）
+      summary: 物件登録（admin / office、officeは有効な物件のみ）
       requestBody: { $ref: '#/components/requestBodies/JsonBody' }
       responses:
         '201': { $ref: '#/components/responses/Success' }
+        '400': { $ref: '#/components/responses/Validation' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /properties/{id}:
     parameters:
       - $ref: '#/components/parameters/ResourceId'

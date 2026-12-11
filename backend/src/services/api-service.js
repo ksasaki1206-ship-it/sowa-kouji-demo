@@ -22,6 +22,7 @@ const withoutVersion = body => {
   const { version:unusedVersion, auditDetail:unusedAuditDetail, roomDraft:unusedRoomDraft, ...changes } = safeBusinessFields(body);
   return changes;
 };
+const propertyNameKey = value => String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 const normalizeRoomNumber = value => String(value || '')
   .trim()
   .replace(/[０-９]/g, character => String.fromCharCode(character.charCodeAt(0) - 0xFEE0))
@@ -84,7 +85,7 @@ export function createApiService(provider, { photoBinaryStore = createMemoryPhot
     if (!store) throw notFoundError('リソースが見つかりません。');
     return store;
   };
-  const requireMasterWriteRole = (name, user) => name === 'rooms'
+  const requireMasterWriteRole = (name, user, create = false) => name === 'rooms' || (create && name === 'properties')
     ? requireRole(user, 'admin', 'office')
     : requireRole(user, 'admin');
   const resolveCaseRoom = async (tx, body, user, propertyId) => {
@@ -191,12 +192,20 @@ export function createApiService(provider, { photoBinaryStore = createMemoryPhot
       return item;
     },
     async createMaster(name, body, user) {
-      requireMasterWriteRole(name, user);
+      requireMasterWriteRole(name, user, true);
+      if (name === 'properties' && user.role === 'office' && body?.active === false) throw forbiddenError();
       return inTransaction(async tx => {
         const prefixes = { properties:'property', rooms:'room', staff:'staff' };
         const safeBody = safeBusinessFields(body);
         const item = { ...safeBody, id:safeBody.id || resourceId(prefixes[name] || 'master'), active:safeBody.active !== false, version:1 };
-        if (name === 'properties') requiredString(item, 'name', '物件名');
+        if (name === 'properties') {
+          item.name = requiredString(item, 'name', '物件名').replace(/\s+/g, ' ');
+          const key = propertyNameKey(item.name);
+          await tx.properties.lockName?.(key);
+          if ((await tx.properties.list()).some(property => propertyNameKey(property.name) === key)) {
+            throw conflictError('同じ物件名が登録されています。物件一覧をご確認ください。', { field:'name' });
+          }
+        }
         if (name === 'rooms') {
           requiredString(item, 'propertyId', 'propertyId');
           requiredString(item, 'roomNumber', '部屋番号');

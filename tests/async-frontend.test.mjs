@@ -183,3 +183,22 @@ test('pending guard disables a control and prevents double submission', async ()
   assert.equal(control.disabled, false);
   assert.equal(control.textContent, '保存');
 });
+
+test('officeで新しい物件を登録し、選択した物件に未登録の部屋と案件を保存できる', async () => {
+  requestUser = 'office';
+  try {
+    const session = { role:'office', user:'事務所', userId:'office' };
+    const current = createApplicationStore(provider);
+    await current.snapshot.load(session);
+    const property = { name:'新規登録からの案件テスト', active:true };
+    await current.properties.create(property);
+    assert.equal(current.properties.getByName(property.name).id, property.id);
+    assert.equal(current.rooms.listByProperty(property.id).length, 0);
+    await assert.rejects(current.properties.update(property.id, { active:false }), e => e.status === 403);
+    const item = { id:'case-registration', property:property.name, propertyId:property.id, roomId:'', room:'305号室', status:'問い合わせ' };
+    await current.cases.create(item, { roomDraft:{ propertyId:property.id, roomNumber:item.room } });
+    await current.reload(session);
+    assert.equal(current.cases.get(item.id).roomId, current.rooms.getByPropertyRoom(property.id, item.room).id);
+    assert.equal(current.properties.get(property.id).active, true);
+  } finally { requestUser = 'nishiyama'; }
+});

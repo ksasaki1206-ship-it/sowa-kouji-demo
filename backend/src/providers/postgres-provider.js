@@ -191,6 +191,14 @@ function createProvider(executor, { pool, transactional = false } = {}) {
     }
   }
 
+  class PostgresPropertyStore extends PostgresStore {
+    // Hold the name lock through the duplicate check and insert, even across instances.
+    async lockName(key) {
+      if (!transactional) throw new Error('物件名の確認にはトランザクションが必要です。');
+      await executor.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', ['properties', key]);
+    }
+  }
+
   provider = {
     kind:'postgres',
     persistent:true,
@@ -213,7 +221,7 @@ function createProvider(executor, { pool, transactional = false } = {}) {
       }
     },
     cases:new PostgresCaseStore(),
-    properties:new PostgresStore('properties'),
+    properties:new PostgresPropertyStore('properties'),
     rooms:new PostgresStore('rooms'),
     staff:new PostgresStore('staff'),
     responses:new PostgresStore('responses'),

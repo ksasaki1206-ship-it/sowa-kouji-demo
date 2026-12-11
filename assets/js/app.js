@@ -1,10 +1,12 @@
+import { schedulePeriod, moveSchedule } from './schedule-period.js?v=20261211-35';
+import { matchingProperties, propertyNameKey } from './property-search.js?v=20261211-35';
 import { STATUSES, STAFF_TYPES, DEFAULT_DURATIONS, PHOTO_GROUPS, createCase, createProperty, createRoom, normalizePropertyName, normalizeRoomNumber, clone, todayKey, plusDays } from './data.js?v=20260901-22';
 import { dataAccess as dataProvider, dataSourceConfig, remoteAuthController } from './data-access.js?v=20260903-34';
 import { createApplicationStore } from './application-store.js?v=20260903-33';
 import { createRequestGate, messageForDataError, runWithPending } from './async-ui.js?v=20260901-22';
 import { addAudit as appendLocalAudit, auditChanges as appendLocalAuditChanges } from './audit.js?v=20260901-22';
-import { USERS, USER_DEFINITIONS, ROLE_DEFINITIONS, getSession, authenticate, logout as clearSession, ensureCredentials, changeOwnPassword, resetUserPassword, resetAllPasswords, can } from './auth.js?v=20260902-32';
-import { WORKFLOW_STEPS, getNextAction, getCaseAlerts, getAllAlerts, getDashboardMetrics, getStaffEvents, matchesCasePreset, matchesPastCase, recordWorkflowStep, workerOwnsCase, findScheduleConflicts, findDuplicateCases, selectableRooms, casePrefillForRoom, caseDraftForCreatedRoom, groupCasesByRoom, formatScheduleRange, responseForCase as workflowResponseForCase } from './workflow.js?v=20260903-33';
+import { USERS, USER_DEFINITIONS, ROLE_DEFINITIONS, getSession, authenticate, logout as clearSession, ensureCredentials, changeOwnPassword, resetUserPassword, resetAllPasswords, can } from './auth.js?v=20261211-35';
+import { WORKFLOW_STEPS, getNextAction, getCaseAlerts, getAllAlerts, getDashboardMetrics, getStaffEvents, matchesCasePreset, matchesPastCase, recordWorkflowStep, workerOwnsCase, findScheduleConflicts, findDuplicateCases, selectableRooms, casePrefillForRoom, caseDraftForCreatedRoom, groupCasesByRoom, formatScheduleRange, responseForCase as workflowResponseForCase } from './workflow.js?v=20261211-35';
 import { SCHEDULE_TYPES, SCHEDULE_REASON_CATEGORIES, CANCEL_REASON_CATEGORIES, isCancelledCase, isArchivedCase, isOperationalCase } from './lifecycle.js?v=20260901-22';
 import { ROUTE_TYPES, parseAppRoute, buildCaseUrl, buildResidentUrl, clearAppRoute, evaluateCaseRoute } from './routing.js?v=20260901-22';
 import { generateResidentAccessToken, residentAccessStatus } from './resident-access.js?v=20260901-22';
@@ -32,6 +34,7 @@ let lifecycleActionContext = null;
 let editingCaseSnapshot = null;
 const CASE_ROOM_DRAFT_VALUE = '__new_room_draft__';
 let pendingCaseRoomDraft = null;
+let creatingPropertyForCase = false;
 let caseListMode = 'active';
 let pendingRoute = parseAppRoute(location.href);
 let residentRouteCase = null;
@@ -83,14 +86,22 @@ function propertyReferenceHtml(property) {
   return `<div><span>住所</span><b>${esc(property.address || '未登録')}</b></div><div><span>管理会社／オーナー</span><b>${esc(propertyOwnerSummary(property) || '未登録')}</b></div><div><span>駐車情報</span><b>${esc(property.parkingInfo || '未登録')}</b></div><div><span>アクセス情報</span><b>${esc(property.accessInfo || '未登録')}</b></div>${property.commonNote ? `<div class="property-note"><span>共通備考</span><b>${esc(property.commonNote)}</b></div>` : ''}`;
 }
 
-function populateCasePropertySelect(source, fillLegacy = !source.id) {
+function populateCasePropertySelect(source, fillLegacy = !source.id, query = '') {
   const select = $('caseForm').elements.propertyId;
-  const selected = propertyById(source.propertyId) || dataAccess.properties.getByName(source.property);
-  const candidates = propertyList().filter(item => item.active);
+  const selected = propertyById(source.propertyId) || (source.property && dataAccess.properties.getByName(source.property));
+  const candidates = matchingProperties(propertyList(), query);
   if (selected && !candidates.some(item => item.id === selected.id)) candidates.push(selected);
-  candidates.sort((a,b) => a.name.localeCompare(b.name, 'ja'));
-  select.innerHTML = candidates.map(item => `<option value="${esc(item.id)}">${esc(item.name)}${item.active ? '' : '（無効・既存）'}</option>`).join('');
+  const searching = Boolean(normalizePropertyName(query));
+  const placeholder = searching ? (candidates.length ? '候補から選択' : '該当する物件なし') : '物件を選択';
+  select.innerHTML = `<option value="">${placeholder}</option>` + candidates.map(item => `<option value="${esc(item.id)}">${esc(item.name)}${searching && item.address ? ` ／ ${esc(item.address)}` : ''}${item.active ? '' : '（無効・既存）'}</option>`).join('');
   if (selected && [...select.options].some(option => option.value === selected.id)) select.value = selected.id;
+  const results = $('propertyMatches');
+  results.innerHTML = searching ? candidates.slice(0, 5).map(item =>
+    `<button class="property-match" type="button" data-id="${esc(item.id)}"><b>${esc(item.name)}</b><span>${esc(item.address || '住所未登録')}</span></button>`
+  ).join('') : '';
+  $('propertyMatchStatus').textContent = searching
+    ? candidates.length ? `候補 ${candidates.length}件${candidates.length > 5 ? '（先頭5件を表示。物件欄ですべて選択できます）' : ''}` : '該当する物件がありません。新しい物件を登録できます。'
+    : '';
   updateCasePropertyInfo(fillLegacy);
 }
 
@@ -99,8 +110,8 @@ function updateCasePropertyInfo(fillLegacy = false) {
   const property = propertyById(form.elements.propertyId.value);
   form.elements.property.value = property?.name || '';
   $('casePropertyInfo').innerHTML = propertyReferenceHtml(property);
-  if (fillLegacy && property) {
-    form.elements.address.value = property.address || '';
+  if (fillLegacy) {
+    form.elements.address.value = property?.address || '';
     form.elements.owner.value = propertyOwnerSummary(property);
   }
 }
@@ -118,7 +129,7 @@ function updateCaseRoom() {
 function populateCaseRoomSelect(source = {}) {
   const form = $('caseForm');
   const propertyId = form.elements.propertyId.value;
-  const selected = roomById(source.roomId) || dataAccess.rooms.getByPropertyRoom(propertyId, source.room);
+  const selected = roomById(source.roomId) || (source.room && dataAccess.rooms.getByPropertyRoom(propertyId, source.room));
   const rooms = selectableRooms(roomList(), propertyId, selected?.id || '').sort((a,b) => a.roomNumber.localeCompare(b.roomNumber, 'ja', { numeric:true }));
   const draft = pendingCaseRoomDraft?.propertyId === propertyId ? pendingCaseRoomDraft : null;
   form.elements.roomId.innerHTML = '<option value="">部屋を選択</option>' + rooms.map(room => `<option value="${esc(room.id)}">${esc(room.roomNumber)}${room.active ? '' : '（無効・既存）'}</option>`).join('') + (draft ? `<option value="${CASE_ROOM_DRAFT_VALUE}">${esc(draft.roomNumber)}（未保存）</option>` : '');
@@ -280,11 +291,13 @@ function ensurePhase2Ui() {
   document.body.insertAdjacentHTML('beforeend', '<div id="photoWarningModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="photoWarningTitle"><div class="modalbox account-modal"><div class="modalhead"><div id="photoWarningTitle" class="big">施工後写真が未登録です</div></div><p>施工後写真が登録されていません。このまま工程を進めますか？</p><div class="warning-actions"><button id="photoWarningAdd" class="btn primary" type="button">写真を追加する</button><button id="photoWarningProceed" class="btn danger" type="button">このまま進める</button><button id="photoWarningCancel" class="btn" type="button">キャンセル</button></div></div></div><div id="workerCompleteModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="workerCompleteTitle"><div class="modalbox account-modal"><div class="modalhead"><div id="workerCompleteTitle" class="big">作業完了報告</div><button id="closeWorkerComplete" class="btn" type="button">閉じる</button></div><form id="workerCompleteForm" class="form"><input type="hidden" name="caseId"><div id="workerCompletePhoto" class="completion-photo"></div><label><span>完了報告・現場備考</span><textarea class="textarea" name="completionNote" placeholder="作業内容や申し送り"></textarea></label><label class="confirm-check"><input type="checkbox" name="confirmed" required><span>作業内容と写真を確認しました</span></label><button class="btn primary full" type="submit">完了を報告する</button></form></div></div>');
   $('staffAdminButton').insertAdjacentHTML('afterend', '<button id="propertyButton" class="btn logout hidden" type="button">物件情報</button>');
   const propertyLabel = $('caseForm').elements.property.closest('label');
-  propertyLabel.innerHTML = '<span>物件</span><select class="select" name="propertyId" required></select><input type="hidden" name="property">';
+  propertyLabel.closest('.two').insertAdjacentHTML('beforebegin',
+    '<div id="casePropertySearch"><label><span>物件名で検索</span><input class="input" id="propertyQuery" type="search" autocomplete="off" placeholder="物件名の一部を入力" aria-controls="propertyMatches propertyChoices" aria-describedby="propertyMatchStatus"></label><div class="muted" id="propertyMatchStatus" role="status"></div><div id="propertyMatches" class="property-matches"></div></div>');
+  propertyLabel.innerHTML = '<span>物件</span><select class="select" name="propertyId" id="propertyChoices" required></select><input type="hidden" name="property">';
   const roomLabel = $('caseForm').elements.room.closest('label');
   roomLabel.innerHTML = '<span>部屋</span><select class="select" name="roomId" required></select><input type="hidden" name="room">';
   propertyLabel.closest('.two').insertAdjacentHTML('afterend', '<div id="casePropertyInfo" class="property-reference"></div><div class="case-master-actions"><button id="newPropertyFromCase" class="btn property-create-link hidden" type="button">＋ 新しい物件を登録</button><button id="newRoomFromCase" class="btn property-create-link hidden" type="button">＋ 未登録の部屋を追加</button></div>');
-  document.body.insertAdjacentHTML('beforeend', `<div id="propertyAdminModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="propertyAdminTitle"><div class="modalbox property-admin-modal"><div class="modalhead"><div id="propertyAdminTitle" class="big">物件情報</div><button id="closePropertyAdmin" class="btn" type="button">閉じる</button></div><p class="muted">物件共通情報と、この物件に紐づく案件を確認できます。</p><section id="propertyFormSection"><form id="propertyForm" class="form property-form"><input type="hidden" name="id"><div class="two"><label><span>物件名</span><input class="input" name="name" required></label><label><span>住所</span><input class="input" name="address"></label></div><div class="two"><label><span>管理会社</span><input class="input" name="managementCompany"></label><label><span>オーナー名</span><input class="input" name="ownerName"></label></div><div class="two"><label><span>駐車情報</span><input class="input" name="parkingInfo"></label><label><span>入館／鍵／アクセス情報</span><input class="input" name="accessInfo"></label></div><label><span>物件共通備考</span><textarea class="textarea" name="commonNote"></textarea></label><label class="confirm-check"><input type="checkbox" name="active" checked><span>有効な物件として使用する</span></label><div class="actions"><button class="btn primary" type="submit">物件を保存</button><button id="clearPropertyForm" class="btn" type="button">新規入力に戻す</button></div><div id="propertyFormError" class="form-error hidden" role="alert"></div></form></section><div id="propertyAdminList" class="property-admin-list"></div></div></div><div id="propertyDetailModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="propertyDetailTitle"><div class="modalbox property-detail-modal"><div class="modalhead"><div id="propertyDetailTitle" class="big">物件詳細</div><button id="closePropertyDetail" class="btn" type="button">閉じる</button></div><div id="propertyDetailContent"></div></div></div><div id="duplicateCaseModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="duplicateCaseTitle"><div class="modalbox account-modal"><div class="modalhead"><div id="duplicateCaseTitle" class="big">⚠ この部屋には進行中の案件があります</div></div><div id="duplicateCaseDetails" class="conflict-details"></div><p>このまま新しい案件を登録しますか？</p><div class="warning-actions"><button id="duplicateCaseReview" class="btn primary" type="button">既存案件を確認</button><button id="duplicateCaseProceed" class="btn danger" type="button">このまま登録</button><button id="duplicateCaseCancel" class="btn" type="button">キャンセル</button></div></div></div>`);
+  document.body.insertAdjacentHTML('beforeend', `<div id="propertyAdminModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="propertyAdminTitle"><div class="modalbox property-admin-modal"><div class="modalhead"><div id="propertyAdminTitle" class="big">物件情報</div><button id="closePropertyAdmin" class="btn" type="button">閉じる</button></div><p class="muted">物件共通情報と、この物件に紐づく案件を確認できます。</p><button id="showPropertyCreate" class="btn property-create-link hidden" type="button" aria-controls="propertyFormSection">＋ 新しい物件を登録</button><section id="propertyFormSection"><form id="propertyForm" class="form property-form"><input type="hidden" name="id"><div class="two"><label><span>物件名</span><input class="input" name="name" required></label><label><span>住所</span><input class="input" name="address"></label></div><div class="two"><label><span>管理会社</span><input class="input" name="managementCompany"></label><label><span>オーナー名</span><input class="input" name="ownerName"></label></div><div class="two"><label><span>駐車情報</span><input class="input" name="parkingInfo"></label><label><span>入館／鍵／アクセス情報</span><input class="input" name="accessInfo"></label></div><label><span>物件共通備考</span><textarea class="textarea" name="commonNote"></textarea></label><label class="confirm-check"><input type="checkbox" name="active" checked><span>有効な物件として使用する</span></label><div class="actions"><button class="btn primary" type="submit">物件を保存</button><button id="clearPropertyForm" class="btn" type="button">新規入力に戻す</button></div><div id="propertyFormError" class="form-error hidden" role="alert"></div></form></section><div id="propertyAdminList" class="property-admin-list"></div></div></div><div id="propertyDetailModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="propertyDetailTitle"><div class="modalbox property-detail-modal"><div class="modalhead"><div id="propertyDetailTitle" class="big">物件詳細</div><button id="closePropertyDetail" class="btn" type="button">閉じる</button></div><div id="propertyDetailContent"></div></div></div><div id="duplicateCaseModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="duplicateCaseTitle"><div class="modalbox account-modal"><div class="modalhead"><div id="duplicateCaseTitle" class="big">⚠ この部屋には進行中の案件があります</div></div><div id="duplicateCaseDetails" class="conflict-details"></div><p>このまま新しい案件を登録しますか？</p><div class="warning-actions"><button id="duplicateCaseReview" class="btn primary" type="button">既存案件を確認</button><button id="duplicateCaseProceed" class="btn danger" type="button">このまま登録</button><button id="duplicateCaseCancel" class="btn" type="button">キャンセル</button></div></div></div>`);
   document.body.insertAdjacentHTML('beforeend', '<div id="lifecycleActionModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="lifecycleActionTitle"><div class="modalbox account-modal"><div class="modalhead"><div id="lifecycleActionTitle" class="big">案件操作</div><button id="closeLifecycleAction" class="btn" type="button">閉じる</button></div><p id="lifecycleActionDescription" class="muted"></p><form id="lifecycleActionForm" class="form"><label id="lifecycleReasonCategoryLabel"><span>理由カテゴリ</span><select class="select" name="reasonCategory"></select></label><label><span id="lifecycleReasonLabel">理由詳細</span><textarea class="textarea" name="reason" placeholder="理由を簡潔に入力"></textarea></label><div id="lifecycleActionError" class="form-error hidden" role="alert"></div><button id="lifecycleActionSubmit" class="btn danger full" type="submit">実行する</button></form></div></div>');
 }
 
@@ -297,7 +310,7 @@ function show(view) {
   if (effectiveView === 'home') renderHome();
   if (effectiveView === 'worker') renderWorkerHome();
   if (view === 'cases') renderCases();
-  if (view === 'schedule') scheduleMode === 'property' ? renderSchedule() : renderStaffSchedule();
+  if (view === 'schedule') setScheduleMode(scheduleMode);
   if (view === 'responses') renderResponses();
   if (view === 'history') renderHistory();
   window.scrollTo({ top: 0, behavior: 'instant' });
@@ -701,14 +714,16 @@ function openCaseModal(c, prefill = {}) {
   const source = c || { ...createCase(), propertyId:prefill.propertyId || '', roomId:prefill.roomId || '' };
   editingCaseSnapshot = c ? clone(c) : null;
   ['property','room','residentName','residentPhone','address','owner','status','surveyAt','surveyDurationMinutes','estimateAmount','materialOrderedAt','materialDeliveryAt','materialReceivedAt','supplier','materialNote','workAt','workDurationMinutes','nextActionOverride','note'].forEach(key => form.elements[key].value = source[key] ?? '');
+  $('propertyQuery').value = '';
+  $('casePropertySearch').classList.toggle('hidden', Boolean(c));
   populateCasePropertySelect(source, !c);
   populateCaseRoomSelect(source);
   populateAssignmentSelect(form.elements.surveyStaffId, 'canSurvey', source.surveyStaffId, source.surveyStaff);
   populateAssignmentSelect(form.elements.workStaffId, 'canWork', source.workStaffId, source.workStaff);
-  $('newPropertyFromCase').classList.toggle('hidden', !can(sessionRole, 'manageProperties'));
+  $('newPropertyFromCase').classList.toggle('hidden', !can(sessionRole, 'createProperty') || Boolean(c && !can(sessionRole, 'manageProperties')));
   $('newRoomFromCase').classList.toggle('hidden', !can(sessionRole, 'manageRooms'));
   updateEndPreviews();
-  (prefill.roomId ? form.elements.residentName : form.elements.propertyId).focus();
+  (prefill.roomId ? form.elements.residentName : c ? form.elements.propertyId : $('propertyQuery')).focus();
 }
 
 function closeCaseModal() { $('modal').classList.add('hidden'); editingCaseSnapshot = null; pendingCaseRoomDraft = null; }
@@ -910,17 +925,33 @@ async function saveWorkerCompletion(event) {
   requestPhotoCheckedAction(c, '施工済', () => runUiAction(() => completeWorkerCase(c, note, control)));
 }
 
-function monthDays() {
-  const now = new Date();
-  const year = now.getFullYear(), month = now.getMonth();
-  const count = new Date(year, month + 1, 0).getDate();
-  return Array.from({length: count}, (_, i) => {
-    const date = new Date(year, month, i + 1);
-    return { key:[year, String(month + 1).padStart(2,'0'), String(i + 1).padStart(2,'0')].join('-'), day:i + 1, weekday:'日月火水木金土'[date.getDay()], weekend:[0,6].includes(date.getDay()) };
-  });
+function currentSchedulePeriod() {
+  const input = $('scheduleDate');
+  if (!input.value || !input.validity.valid) input.value = todayKey();
+  const scope = $('scheduleScope').value;
+  const period = schedulePeriod(scope, input.value);
+  const { start, end } = period;
+  const step = scope === 'fortnight' ? '2週間' : '7日';
+  $('schedulePrev').textContent = scope === 'month' ? '前月' : scope === 'date' ? '前日' : '前の' + step;
+  $('scheduleNext').textContent = scope === 'month' ? '翌月' : scope === 'date' ? '翌日' : '次の' + step;
+  $('schedulePrev').disabled = moveSchedule(scope, input.value, -1) < input.min;
+  $('scheduleNext').disabled = moveSchedule(scope, input.value, 1) > input.max;
+  $('scheduleRange').textContent = scope === 'month'
+    ? start.slice(0,4) + '年' + Number(start.slice(5,7)) + '月'
+    : start === end ? fmtDate(start) : fmtDate(start) + ' 〜 ' + fmtDate(end);
+  return period;
+}
+
+function stepSchedule(direction) {
+  const scope = $('scheduleScope').value;
+  const input = $('scheduleDate');
+  const anchor = input.value && input.validity.valid ? input.value : todayKey();
+  input.value = direction ? moveSchedule(scope, anchor, direction) : todayKey();
+  setScheduleMode(scheduleMode);
 }
 
 function scheduleTable(cases, days) {
+  const today = todayKey();
   const staffLabel = value => value && value !== '未定' ? value : '担当未定';
   const eventHtml = (c, type) => {
     const survey = type === 'survey';
@@ -936,7 +967,7 @@ function scheduleTable(cases, days) {
     const right = roomById(b.roomId)?.roomNumber || b.cases[0]?.room || '';
     return left.localeCompare(right, 'ja', { numeric:true });
   });
-  return `<table class="schedule"><thead><tr><th class="room-head">部屋 / 入居者</th>${days.map(d => `<th class="${d.weekend ? 'weekend' : ''}">${d.day}<br>${d.weekday}</th>`).join('')}</tr></thead><tbody>${groups.map(group => {
+  return `<table class="schedule"><thead><tr><th class="room-head">部屋 / 入居者</th>${days.map(d => `<th scope="col" data-date="${d.key}" class="${d.weekend ? 'weekend' : ''}"${d.key === today ? ' aria-current="date"' : ''}>${d.month}/${d.day}<br>${d.weekday}</th>`).join('')}</tr></thead><tbody>${groups.map(group => {
     const lead = group.cases.find(item => item.status !== '完了') || group.cases[0];
     const displayRoom = roomById(group.roomId)?.roomNumber || lead.room || '部屋未登録';
     const residents = [...new Set(group.cases.map(item => item.residentName).filter(Boolean))].join('・') || '未登録';
@@ -944,9 +975,13 @@ function scheduleTable(cases, days) {
   }).join('')}</tbody></table>`;
 }
 
-function alignScheduleToToday(scroll) {
-  const todayCell = scroll.querySelector(`thead th:nth-child(${new Date().getDate() + 1})`);
-  if (todayCell) scroll.scrollLeft = Math.max(0, todayCell.offsetLeft - 190);
+function alignScheduleToAnchor(scroll) {
+  const anchor = $('scheduleDate').value;
+  const anchorCell = scroll.querySelector(`thead th[data-date="${anchor}"]`);
+  if (anchorCell) {
+    const roomWidth = scroll.querySelector('thead .room-head').offsetWidth;
+    scroll.scrollLeft = Math.max(0, anchorCell.getBoundingClientRect().left - scroll.getBoundingClientRect().left + scroll.scrollLeft - roomWidth);
+  }
 }
 
 function renderSchedule() {
@@ -964,7 +999,7 @@ function renderSchedule() {
     ['現調未確定', roomGroups.filter(group => group.cases.some(c => !c.surveyAt)).length],
     ['施工未確定', roomGroups.filter(group => group.cases.some(c => !c.workAt)).length]
   ].map(([label,count]) => `<div class="summary"><span class="k">${label}</span><b>${count}</b><span class="muted">室</span></div>`).join('');
-  const days = monthDays();
+  const { days } = currentSchedulePeriod();
   const mobile = window.matchMedia('(max-width: 700px)').matches;
   $('scheduleWrap').innerHTML = selectedProperties.map((property, index) => {
     const propertyCases = cases.filter(c => c.propertyId === property.id).sort((a,b) => a.room.localeCompare(b.room, 'ja', {numeric:true}));
@@ -978,8 +1013,8 @@ function renderSchedule() {
   $('scheduleWrap').querySelectorAll('.open-property').forEach(button => button.addEventListener('click', () => openPropertyDetail(button.dataset.id)));
   $('scheduleWrap').querySelectorAll('.schedule-group').forEach(group => {
     const scroll = group.querySelector('.schedule-scroll');
-    if (group.open) alignScheduleToToday(scroll);
-    group.addEventListener('toggle', () => { if (group.open) alignScheduleToToday(scroll); });
+    if (group.open) alignScheduleToAnchor(scroll);
+    group.addEventListener('toggle', () => { if (group.open) alignScheduleToAnchor(scroll); });
   });
 }
 
@@ -1236,17 +1271,15 @@ function renderStaffSchedule() {
   const previous = staffSelect.value || 'all';
   staffSelect.innerHTML = '<option value="all">全担当者</option>' + staff.map(person => `<option value="${esc(person.id)}">${esc(person.name)}</option>`).join('');
   staffSelect.value = previous === 'all' || staff.some(person => person.id === previous) ? previous : 'all';
-  const scope = $('scheduleScope').value;
-  if (!$('scheduleDate').value) $('scheduleDate').value = todayKey();
-  $('scheduleDateLabel').classList.toggle('hidden', scope !== 'date');
+  const { start, end } = currentSchedulePeriod();
   const activeIds = new Set(staff.map(person => person.id));
-  const allEvents = getStaffEvents(state, scope, $('scheduleDate').value).filter(event => activeIds.has(event.staffId));
+  const allEvents = getStaffEvents(state, 'range', start, end).filter(event => activeIds.has(event.staffId));
   const events = staffSelect.value === 'all' ? allEvents : allEvents.filter(event => event.staffId === staffSelect.value);
   const surveyCount = events.filter(event => event.type === 'survey').length;
   const workCount = events.filter(event => event.type === 'work').length;
   const people = new Set(events.map(event => event.staff)).size;
   $('staffScheduleSummary').innerHTML = [['担当者',people,'人'],['現調',surveyCount,'件'],['工事',workCount,'件']].map(([label,count,unit]) => `<div class="summary"><span class="k">${label}</span><b>${count}</b><span class="muted">${unit}</span></div>`).join('');
-  const groups = staffSelect.value === 'all' ? [...new Set(events.map(event => event.staffId))] : [staffSelect.value];
+  const groups = [...new Set(events.map(event => event.staffId))];
   $('staffScheduleList').innerHTML = groups.map(staffId => {
     const person = staffById(staffId);
     const staffEvents = events.filter(event => event.staffId === staffId);
@@ -1656,7 +1689,22 @@ function resetPropertyForm() {
 
 function renderPropertyAdmin() {
   const editable = can(sessionRole, 'manageProperties');
-  $('propertyFormSection').classList.toggle('hidden', !editable);
+  const canCreate = can(sessionRole, 'createProperty');
+  $('propertyFormSection').classList.toggle('hidden', !canCreate || (!editable && !creatingPropertyForCase));
+  $('showPropertyCreate').classList.toggle('hidden', !canCreate || editable || creatingPropertyForCase);
+  const form = $('propertyForm');
+  form.elements.active.closest('label').classList.toggle('hidden', !editable || creatingPropertyForCase);
+  $('propertyAdminList').classList.toggle('hidden', creatingPropertyForCase);
+  $('clearPropertyForm').classList.toggle('hidden', creatingPropertyForCase);
+  $('clearPropertyForm').textContent = editable ? '新規入力に戻す' : 'キャンセル';
+  form.querySelector('[type="submit"]').textContent = creatingPropertyForCase ? '物件を保存して選択' : '物件を保存';
+  $('propertyAdminModal').querySelector('.modalbox > .muted').textContent = creatingPropertyForCase
+    ? '物件を保存すると入力中の案件に戻ります。案件をキャンセルしても保存した物件は残ります。'
+    : editable ? '物件共通情報と、この物件に紐づく案件を確認できます。' : '新しい物件を登録できます。登録済みの物件情報の変更は管理者にご依頼ください。';
+  if (creatingPropertyForCase) {
+    $('propertyAdminTitle').textContent = '新しい物件を登録';
+    return;
+  }
   $('propertyAdminTitle').textContent = editable ? '物件管理' : '物件情報';
   const counts = new Map(propertyList().map(property => [property.id, dataAccess.cases.list().filter(item => item.propertyId === property.id).length]));
   $('propertyAdminList').innerHTML = propertyList().slice().sort((a,b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name, 'ja')).map(property => `<article class="property-admin-row ${property.active ? '' : 'inactive'}"><button class="property-summary open-property" type="button" data-id="${esc(property.id)}"><span><b>${esc(property.name)}</b>${property.active ? '' : '<span class="badge inactive-badge">無効</span>'}</span><small>${esc(property.address || '住所未登録')} ／ 案件 ${counts.get(property.id) || 0}件</small></button>${editable ? `<div class="actions"><button class="btn edit-property" type="button" data-id="${esc(property.id)}">編集</button><button class="btn toggle-property ${property.active ? 'danger' : ''}" type="button" data-id="${esc(property.id)}">${property.active ? '無効化' : '有効化'}</button></div>` : ''}</article>`).join('') || '<div class="card empty">物件情報がありません。</div>';
@@ -1685,53 +1733,89 @@ function renderPropertyAdmin() {
 
 async function saveProperty(event) {
   event.preventDefault();
-  if (!can(sessionRole, 'manageProperties')) return notify('この操作を行う権限がありません。');
   const form = event.currentTarget;
   const id = form.elements.id.value;
+  if (!can(sessionRole, id ? 'manageProperties' : 'createProperty') || (creatingPropertyForCase && id)) return notify('この操作を行う権限がありません。');
   const existing = id ? propertyById(id) : null;
+  if (id && !existing) return setFormError('propertyFormError', '対象の物件を確認できません。');
   const values = Object.fromEntries(Object.keys(PROPERTY_FIELD_LABELS).map(key => [key, key === 'name' ? normalizePropertyName(form.elements[key].value) : form.elements[key].value.trim()]));
-  values.active = form.elements.active.checked;
+  values.active = creatingPropertyForCase || !can(sessionRole, 'manageProperties') || form.elements.active.checked;
   if (!values.name) return setFormError('propertyFormError', '物件名を入力してください。');
-  const duplicate = propertyList().find(property => property.id !== id && normalizePropertyName(property.name) === values.name);
-  if (duplicate) return setFormError('propertyFormError', '同じ物件名が存在します。');
+  const nameKey = propertyNameKey(values.name);
+  const duplicate = propertyList().find(property => property.id !== id && propertyNameKey(property.name) === nameKey);
+  if (duplicate) return setFormError('propertyFormError', duplicate.active
+    ? '同じ物件名が登録されています。登録済みの物件を選択してください。'
+    : '同じ名前の無効な物件があります。管理者に有効化をご依頼ください。');
   setFormError('propertyFormError', '');
   const now = new Date().toISOString();
   await runUiAction(() => runWithPending(form.querySelector('[type="submit"]'), async () => {
-  if (existing) {
-    const before = clone(existing);
-    await dataAccess.properties.update(existing.id, { ...values, updatedAt:now });
-    if (before.name !== values.name) {
-      const linkedCaseIds = new Set();
-      for (const item of dataAccess.cases.list()) {
-        if (item.propertyId !== existing.id) continue;
-        await dataAccess.cases.update(item.id, { property:values.name }, { auditDetail:'物件名変更を案件へ反映' });
-        linkedCaseIds.add(item.id);
+    if (existing) {
+      const before = clone(existing);
+      await dataAccess.properties.update(existing.id, { ...values, updatedAt:now });
+      if (before.name !== values.name) {
+        const linkedCaseIds = new Set();
+        for (const item of dataAccess.cases.list()) {
+          if (item.propertyId !== existing.id) continue;
+          await dataAccess.cases.update(item.id, { property:values.name }, { auditDetail:'物件名変更を案件へ反映' });
+          linkedCaseIds.add(item.id);
+        }
+        if (!dataAccess.isRemote) for (const response of dataAccess.responses.list()) if (linkedCaseIds.has(response.caseId)) await dataAccess.responses.update(response.id, { property:values.name });
       }
-      if (!dataAccess.isRemote) for (const response of dataAccess.responses.list()) if (linkedCaseIds.has(response.caseId)) await dataAccess.responses.update(response.id, { property:values.name });
+      const changes = Object.keys(PROPERTY_FIELD_LABELS).filter(key => String(before[key] || '') !== String(values[key] || '')).map(key => `${PROPERTY_FIELD_LABELS[key]}を変更`);
+      addAudit(state, { property:values.name }, `物件「${values.name}」を編集${changes.length ? `（${changes.join('、')}）` : ''}`);
+      if (before.active !== values.active) addAudit(state, { property:values.name }, `物件「${values.name}」を${values.active ? '有効化' : '無効化'}`);
+    } else {
+      const property = { ...createProperty(), ...values, createdAt:now, updatedAt:now };
+      try {
+        if (!await dataAccess.properties.create(property)) return setFormError('propertyFormError', '物件を追加できませんでした。');
+      } catch (error) {
+        return setFormError('propertyFormError', error.status === 409
+          ? '物件がすでに登録されている可能性があります。最新の物件一覧をご確認ください。' : messageForDataError(error));
+      }
+      addAudit(state, { property:property.name }, `物件「${property.name}」を追加`);
+      if (creatingPropertyForCase) {
+        if (!await persist('物件を登録しました。続けて部屋を選択または追加してください。')) return;
+        pendingCaseRoomDraft = null;
+        $('propertyQuery').value = '';
+        populateCasePropertySelect({ propertyId:property.id }, true);
+        populateCaseRoomSelect();
+        closePropertyAdmin(true);
+        $('newRoomFromCase').focus();
+        return;
+      }
     }
-    const changes = Object.keys(PROPERTY_FIELD_LABELS).filter(key => String(before[key] || '') !== String(values[key] || '')).map(key => `${PROPERTY_FIELD_LABELS[key]}を変更`);
-    addAudit(state, { property:values.name }, `物件「${values.name}」を編集${changes.length ? `（${changes.join('、')}）` : ''}`);
-    if (before.active !== values.active) addAudit(state, { property:values.name }, `物件「${values.name}」を${values.active ? '有効化' : '無効化'}`);
-  } else {
-    const property = { ...createProperty(), ...values, createdAt:now, updatedAt:now };
-    if (!await dataAccess.properties.create(property)) return setFormError('propertyFormError', '物件を追加できませんでした。');
-    addAudit(state, { property:property.name }, `物件「${property.name}」を追加`);
-  }
-  await persist(existing ? '物件を更新しました。' : '物件を追加しました。');
-  resetPropertyForm();
-  renderPropertyAdmin();
-  renderSchedule();
+    await persist(existing ? '物件を更新しました。' : '物件を追加しました。');
+    resetPropertyForm();
+    renderPropertyAdmin();
+    if (currentView === 'schedule') setScheduleMode(scheduleMode);
   }, '保存中…'));
 }
 
-function openPropertyAdmin() {
-  if (sessionRole === 'worker') return;
+function openPropertyAdmin(fromCase = false) {
+  if (sessionRole === 'worker' || (fromCase && !can(sessionRole, 'createProperty'))) return;
+  if (fromCase && editingCaseSnapshot && !can(sessionRole, 'manageProperties')) return;
+  creatingPropertyForCase = fromCase;
   resetPropertyForm();
   renderPropertyAdmin();
   $('propertyAdminModal').classList.remove('hidden');
+  $('propertyAdminModal').querySelector('.modalbox').scrollTop = 0;
+  if (fromCase) {
+    $('modal').inert = true;
+    const name = $('propertyForm').elements.name;
+    name.value = normalizePropertyName($('propertyQuery').value);
+    name.focus();
+  }
 }
 
-function closePropertyAdmin() { $('propertyAdminModal').classList.add('hidden'); }
+function closePropertyAdmin(saved = false) {
+  if (!saved && $('propertyForm').querySelector('[type="submit"]').disabled) return;
+  $('propertyAdminModal').classList.add('hidden');
+  if (creatingPropertyForCase) {
+    creatingPropertyForCase = false;
+    $('modal').inert = false;
+    if (!saved) $('newPropertyFromCase').focus();
+  }
+}
 
 function openPropertyDetail(id) {
   const property = propertyById(id);
@@ -1880,16 +1964,61 @@ async function init() {
   $('staffAdminModal').addEventListener('click', event => { if (event.target === $('staffAdminModal')) closeStaffAdmin(); });
   $('staffForm').addEventListener('submit', saveStaff);
   $('clearStaffForm').addEventListener('click', resetStaffForm);
-  $('propertyButton').addEventListener('click', openPropertyAdmin);
-  $('closePropertyAdmin').addEventListener('click', closePropertyAdmin);
+  $('propertyButton').addEventListener('click', () => openPropertyAdmin());
+  $('closePropertyAdmin').addEventListener('click', () => closePropertyAdmin());
   $('propertyAdminModal').addEventListener('click', event => { if (event.target === $('propertyAdminModal')) closePropertyAdmin(); });
+  $('propertyAdminModal').addEventListener('keydown', event => {
+    if (creatingPropertyForCase && event.key === 'Escape' && !event.isComposing) closePropertyAdmin();
+  });
   $('propertyForm').addEventListener('submit', saveProperty);
-  $('clearPropertyForm').addEventListener('click', resetPropertyForm);
+  $('showPropertyCreate').addEventListener('click', () => {
+    if (!can(sessionRole, 'createProperty')) return;
+    resetPropertyForm();
+    $('showPropertyCreate').classList.add('hidden');
+    $('propertyFormSection').classList.remove('hidden');
+    $('propertyForm').elements.name.focus();
+  });
+  $('clearPropertyForm').addEventListener('click', () => {
+    resetPropertyForm();
+    if (!can(sessionRole, 'manageProperties')) {
+      renderPropertyAdmin();
+      $('showPropertyCreate').focus();
+    }
+  });
   $('closePropertyDetail').addEventListener('click', closePropertyDetail);
   $('propertyDetailModal').addEventListener('click', event => { if (event.target === $('propertyDetailModal')) closePropertyDetail(); });
-  $('caseForm').elements.propertyId.addEventListener('change', () => { pendingCaseRoomDraft = null; updateCasePropertyInfo(true); populateCaseRoomSelect({}); });
+  $('caseForm').elements.propertyId.addEventListener('change', () => {
+    pendingCaseRoomDraft = null;
+    $('propertyMatchStatus').textContent = '';
+    $('propertyMatches').replaceChildren();
+    updateCasePropertyInfo(true);
+    if ($('propertyQuery').value && $('caseForm').elements.propertyId.value) {
+      $('propertyQuery').value = '';
+      populateCasePropertySelect({ propertyId:$('caseForm').elements.propertyId.value }, false);
+    }
+    populateCaseRoomSelect({});
+  });
   $('caseForm').elements.roomId.addEventListener('change', selectCaseRoom);
-  $('newPropertyFromCase').addEventListener('click', () => { closeCaseModal(); openPropertyAdmin(); });
+  $('propertyQuery').addEventListener('input', event => {
+    pendingCaseRoomDraft = null;
+    populateCasePropertySelect({}, true, event.currentTarget.value);
+    populateCaseRoomSelect();
+  });
+  $('propertyMatches').addEventListener('click', event => {
+    const button = event.target.closest('button[data-id]');
+    if (!button) return;
+    const form = $('caseForm');
+    form.elements.propertyId.value = button.dataset.id;
+    form.elements.propertyId.dispatchEvent(new Event('change'));
+    form.elements.roomId.focus();
+  });
+  $('propertyQuery').addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    const select = $('caseForm').elements.propertyId;
+    ($('propertyMatches').querySelector('button') || (select.options.length > 1 ? select : $('newPropertyFromCase'))).focus();
+  });
+  $('newPropertyFromCase').addEventListener('click', () => openPropertyAdmin(true));
   $('newRoomFromCase').addEventListener('click', () => runUiAction(() => {
     const propertyId = $('caseForm').elements.propertyId.value;
     const property = propertyById(propertyId);
@@ -1974,8 +2103,11 @@ async function init() {
   $('scheduleProperty').addEventListener('change', renderSchedule);
   document.querySelectorAll('[data-schedule-mode]').forEach(button => button.addEventListener('click', () => setScheduleMode(button.dataset.scheduleMode)));
   $('scheduleStaff').addEventListener('change', renderStaffSchedule);
-  $('scheduleScope').addEventListener('change', renderStaffSchedule);
-  $('scheduleDate').addEventListener('change', renderStaffSchedule);
+  $('scheduleScope').addEventListener('change', () => setScheduleMode(scheduleMode));
+  $('scheduleDate').addEventListener('change', () => setScheduleMode(scheduleMode));
+  $('schedulePrev').addEventListener('click', () => stepSchedule(-1));
+  $('scheduleNext').addEventListener('click', () => stepSchedule(1));
+  $('scheduleToday').addEventListener('click', () => stepSchedule(0));
   $('historyUser').addEventListener('change', renderHistory);
   $('historyProperty').addEventListener('change', renderHistory);
   window.addEventListener('hashchange', () => {

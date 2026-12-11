@@ -55,7 +55,7 @@ test('draftは未保存表示され、閉じる・property変更では破棄さ�
   const app = await read('../assets/js/app.js');
   assert.match(app, /\$\{esc\(draft\.roomNumber\)\}（未保存）/);
   assert.match(app, /function closeCaseModal\(\) \{[^}]*pendingCaseRoomDraft = null/);
-  assert.match(app, /propertyId\.addEventListener\('change', \(\) => \{ pendingCaseRoomDraft = null/);
+  assert.match(app, /propertyId\.addEventListener\('change', \(\) => \{\s*pendingCaseRoomDraft = null/);
   assert.match(app, /dataAccess\.cases\.create\(c, \{ auditDetail:'案件を新規登録', roomDraft \}\)/);
   assert.match(app, /dataAccess\.cases\.update\(c\.id, caseValues, \{ auditDetail:'案件情報を編集', roomDraft \}\)/);
 });

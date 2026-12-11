@@ -113,6 +113,18 @@ test('admin user管理・role/staffId認可', async t => {
   const office = await login('office01');
   const worker = await login('worker01');
 
+  await t.test('正式認証のofficeは物件の作成のみ可能でworkerの作成は不可', async () => {
+    const create = idToken => request('/api/v1/properties', { method:'POST', idToken, body:{ name:'権限確認用物件' } });
+    assert.equal((await create(worker.idToken)).response.status, 403);
+    const created = await create(office.idToken);
+    assert.equal(created.response.status, 201);
+    const path = '/api/v1/properties/' + created.payload.data.id;
+    const edit = idToken => request(path, { method:'PATCH', idToken, body:{ version:1, name:'管理者が変更' } });
+    assert.equal((await edit(office.idToken)).response.status, 403);
+    assert.equal((await edit(worker.idToken)).response.status, 403);
+    assert.equal((await edit(admin.idToken)).response.status, 200);
+  });
+
   await t.test('adminだけがuser一覧を取得でき、office/workerは拒否される', async () => {
     assert.equal((await request('/api/v1/users', { idToken:admin.idToken })).response.status, 200);
     assert.equal((await request('/api/v1/users', { idToken:office.idToken })).response.status, 403);

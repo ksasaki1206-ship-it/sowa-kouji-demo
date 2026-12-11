@@ -95,6 +95,25 @@ test('PostgreSQL login lock queryは日時parameterをtimestamptzへ明示変換
   assert.equal(captured.values[4] instanceof Date, true);
 });
 
+test('物件作成は同じPostgreSQLトランザクションで名称ロック後に重複を確認する', async () => {
+  const calls = [];
+  const client = {
+    async query(sql, params) {
+      calls.push([sql, params]);
+      if (sql.startsWith('SELECT * FROM properties')) return { rows:[{ id:'existing', name:'同名 A棟', active:true }] };
+      return { rows:[] };
+    },
+    release() { calls.push(['release']); }
+  };
+  const provider = createPostgresProvider({ pool:{ async connect() { return client; } } });
+  const service = createApiService(provider);
+  await assert.rejects(service.createMaster('properties', { name:' 同名　ａ棟 ' }, office), error => error.status === 409);
+  assert.deepEqual(calls.map(([sql]) => sql.split(' ')[0]), ['BEGIN','SELECT','SELECT','ROLLBACK','release']);
+  assert.match(calls[1][0], /pg_advisory_xact_lock/);
+  assert.deepEqual(calls[1][1], ['properties','同名 a棟']);
+  assert.match(calls[2][0], /FROM properties/);
+});
+
 test('PostgreSQL CRUD・競合・transaction・再起動永続化', { skip:integrationEnabled ? false : 'TEST_DATABASE_URLとALLOW_DATABASE_RESET=trueが必要です' }, async t => {
   const connectionString = process.env.TEST_DATABASE_URL;
   const ssl = process.env.TEST_DATABASE_SSL === 'true';

@@ -207,8 +207,14 @@ export function getDashboardMetrics(state) {
   };
 }
 
-export function getStaffEvents(state, scope = 'week', targetDate = '') {
+export function getStaffEvents(state, scope = 'week', targetDate = '', endDate = '') {
   const today = todayKey();
-  const include = value => scope === 'today' ? dateOnly(value) === today : scope === 'date' ? dateOnly(value) === targetDate : isThisWeek(value);
+  const include = value => {
+    const day = dateOnly(value);
+    if (scope === 'range') return day >= targetDate && day <= endDate;
+    if (scope === 'today') return day === today;
+    if (scope === 'date') return day === targetDate;
+    return isThisWeek(value);
+  };
   return caseRepository.list(state).flatMap(caseScheduleEvents).filter(event => include(event.at)).sort((a, b) => a.at.localeCompare(b.at));
 }
